@@ -1,4 +1,22 @@
+# gerados no build (GitHub Actions)
 build/
 *.xcodeproj
 xcuserdata/
+ChargeSpeed/Info.plist
+ChargeSpeedLiveActivity/Info.plist
+Relogio/Info.plist
+Payload/
+*.ipa
+*.log
+# logs do build que você baixa para o Claude ler
+logs/
 .DS_Store
+__pycache__/
+# o Claude não grava dentro de .github: deixa aqui e o Move-Item põe no lugar (ver LEIA-ME.md)
+PARA-A-PASTA-*/
+# nunca no repositório público
+.env
+.env.*
+*.p8
+*.p12
+*.mobileprovision

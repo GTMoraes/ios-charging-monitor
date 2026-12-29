@@ -1,17 +1,17 @@
 import AppIntents
 import Foundation
 
-/// Acoes para os Atalhos.
+/// Ações para os Atalhos.
 ///
-/// **Por que `LiveActivityIntent` e nao `AppIntent`.** A Apple exige que o app
-/// esteja em primeiro plano e visivel para criar uma Live Activity localmente:
+/// **Por que `LiveActivityIntent` e não `AppIntent`.** A Apple exige que o app
+/// esteja em primeiro plano e visível para criar uma Live Activity localmente:
 /// chamada de background, `Activity.request` falha com
-/// `ActivityAuthorizationError.visibility`. `LiveActivityIntent` e a excecao
-/// oficial — quando a acao e disparada pelo usuario (Atalho, Siri, widget), o
-/// sistema concede ao app o privilegio de criar a atividade mesmo em background.
+/// `ActivityAuthorizationError.visibility`. `LiveActivityIntent` é a exceção
+/// oficial: quando a ação é disparada pelo usuário (Atalho, Siri, widget), o
+/// sistema concede ao app o privilégio de criar a atividade mesmo em background.
 
-/// Apresentacao **enxuta** — para as automacoes. A ilha expandida fica quase da
-/// altura da compacta, entao a aparicao automatica vira um pisca lateral em vez
+/// Apresentação **enxuta**, para as automações. A ilha expandida fica quase da
+/// altura da compacta, então a aparição automática vira um pisca lateral em vez
 /// de um card na sua cara.
 struct StartChargeMonitorIntent: LiveActivityIntent {
     static var title: LocalizedStringResource = "Iniciar monitor de carga"
@@ -23,9 +23,9 @@ struct StartChargeMonitorIntent: LiveActivityIntent {
     }
 }
 
-/// Apresentacao **completa** — para o Botao de Acao e o Centro de Controle,
-/// quando e voce que pede. Se a atividade ja estiver rodando, ela apenas **troca
-/// de layout sem recriar** — e recriar e o que faz a ilha expandir.
+/// Apresentação **completa**, para o Botão de Ação e o Centro de Controle,
+/// quando é você que pede. Se a atividade já estiver rodando, ela apenas **troca
+/// de layout sem recriar**, e recriar é o que faz a ilha expandir.
 struct StartDetailedMonitorIntent: LiveActivityIntent {
     static var title: LocalizedStringResource = "Iniciar monitor detalhado"
     static var description = IntentDescription("Ilha completa: barra, adaptador, perfil PD, temperatura e pico.")
@@ -42,14 +42,12 @@ struct StopChargeMonitorIntent: LiveActivityIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        LiveActivityController.shared.adopt()
-        let estava = LiveActivityController.shared.isRunning
-        LiveActivityController.shared.endActivity()
-        return .result(dialog: estava ? "Monitor encerrado." : "Nao havia monitor rodando.")
+        let estava = await Medicao.shared.parar()
+        return .result(dialog: estava ? "Monitor encerrado." : "Não havia monitor rodando.")
     }
 }
 
-/// Corpo comum das duas acoes de inicio.
+/// Corpo comum das duas ações de início.
 @MainActor
 private enum ChargeMonitorStart {
     static func run(detailed: Bool) async throws -> some IntentResult & ProvidesDialog {
@@ -57,54 +55,27 @@ private enum ChargeMonitorStart {
         controller.detailedLayout = detailed
         controller.beginIntent()
         defer { controller.endIntent() }
-        // Antes da primeira leitura: cada leitura chama sync(), e sem adotar a
-        // atividade que ja esta na tela ele criaria uma segunda.
-        controller.adopt()
-
-        let monitor = controller.reusableMonitor() ?? PowerMonitor()
 
         // Aquecimento. Nos primeiros segundos depois de plugar a corrente ainda
-        // nao subiu: a leitura crua diz 0 W e "em espera". Duas tentativas so
-        // pegam o caso facil; o resto o loop continuo corrige em segundos.
-        var pluggedIn = false
-        for _ in 0..<4 {
-            monitor.refresh()
-            guard let snap = monitor.snapshot else { break }
-            pluggedIn = snap.externalConnected
-            if !pluggedIn { break }
-            if let watts = snap.primaryWatts?.value, watts > 0.5 { break }
-            try? await Task.sleep(for: .milliseconds(500))
+        // não subiu, e num processo recém-acordado os sensores ainda não
+        // responderam: a leitura crua diz 0 W e "em espera".
+        guard let snap = await Medicao.shared.aquecer() else {
+            return .result(dialog: "Não consegui ler os sensores.")
         }
-
-        guard let snap = monitor.snapshot else {
-            return .result(dialog: "Nao consegui ler os sensores.")
-        }
-        guard pluggedIn else {
-            return .result(dialog: "O carregador nao esta conectado.")
+        guard snap.externalConnected else {
+            return .result(dialog: "O carregador não está conectado.")
         }
 
         controller.renewIfOld()
-        controller.noteBackgroundWake("atalho")
-        controller.sync(monitor)
-
-        // A primeira leitura de um processo recem-acordado costuma vir vazia: os
-        // sensores HID ainda nao responderam. Em vez de esperar mais aqui (o
-        // intent tem orcamento curto), entrega a atividade e deixa o loop
-        // continuo corrigir. `takeOwnership` e o que mantem o monitor vivo
-        // depois que este metodo retorna.
-        controller.takeOwnership(of: monitor)
-        if !controller.isMeasuring {
-            controller.beginBackgroundGrace()
-        } else if controller.isRunning {
-            KeepAlive.shared.restart()
-        }
+        controller.sync(PowerMonitor.shared)
+        Medicao.shared.continuar("atalho")
         BackgroundRefresh.schedule(after: 60)
 
         if let failure = controller.lastFailure {
-            return .result(dialog: "Nao consegui criar a Live Activity: \(failure)")
+            return .result(dialog: "Não consegui criar a Live Activity: \(failure)")
         }
 
-        let watts = snap.primaryWatts.map { String(format: "%.1f W", $0.value) } ?? "sem leitura"
+        let watts = snap.primaryWatts.map { Fmt.w($0.value) } ?? "sem leitura"
         let modo = detailed ? "detalhado" : "enxuto"
         return .result(dialog: "Monitorando: \(watts) — \(modo), \(KeepAlive.shared.statusText).")
     }

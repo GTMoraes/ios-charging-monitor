@@ -1,206 +1,299 @@
-name: Build unsigned IPA
+# Vai em .github/workflows/build-ipa.yml. O Claude nao grava dentro de .github: deixa em PARA-A-PASTA-.github-workflows,
+# e o subir-atualizacao.ps1 poe no lugar.
+name: Gerar o IPA (AltStore e link assinado)
 
-# Compila o ChargeSpeed num macOS alugado do GitHub e publica o .ipa
-# sem assinatura num Release. Quem assina e instala e o AltStore, no iPhone.
+# Compila o app do iPhone, com o do relogio e a Atividade ao Vivo dentro, num macOS do GitHub. Saem dois, do mesmo build:
+#  - o do link assinado: pela sua conta paga (ad hoc, cloud signing com a chave da API do App Store Connect), so para
+#    o iPhone e o relogio registrados nela. Leva dentro os UDIDs, por isso NUNCA vai para o Release nem para os
+#    artefatos, que sao publicos: vai para o MinIO do GT-SRV, num endereco secreto (ferramentas/atualizacao.py). O Bark
+#    avisa quando fica pronto e o proprio app se atualiza (ChargeSpeed/Extras/Atualizacao.swift). Precisa dos 5 segredos:
+#    ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_P8, APPLE_TEAM_ID e APPS_ENVIO;
+#  - o da AltStore: sem assinatura e SEM o app do relogio (a AltStore nao instala no relogio), num Release.
+# Nada vai para o TestFlight.
 
 on:
-  # Cada push na main gera um .ipa (subida pelo git, como no NFSU2). Mudanca so
-  # em documentacao nao gasta build.
   push:
     branches: [main]
     paths-ignore: ['**/*.md']
   workflow_dispatch:
-    inputs:
-      battery_wh:
-        description: "Energia util da bateria em Wh (iPhone 17 = 14.3 | 17 Pro = 16.5 | 17 Pro Max = 19.7 | Air = 12.2)"
-        required: true
-        default: "14.3"
-      bundle_id:
-        description: "Bundle identifier do app"
-        required: true
-        default: "com.gtm.chargespeed"
+
+concurrency:
+  group: build-ipa
+  cancel-in-progress: true
 
 permissions:
-  contents: write
+  contents: write   # para criar o Release com o .ipa da AltStore
 
 jobs:
-  build:
-    runs-on: macos-26
-    timeout-minutes: 30
-
+  ipa:
+    # Imagem com Xcode 27 (a mesma do Nobreak, do Ventilador e do Adaptador)
+    runs-on: xcode-27
+    timeout-minutes: 75
     steps:
-      - name: Baixar o codigo
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Selecionar o Xcode mais recente da maquina
+      - name: Escolher o Xcode mais novo
         run: |
-          set -euo pipefail
-          ls -d /Applications/Xcode*.app
-          XC="$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
-          echo "Usando $XC"
-          sudo xcode-select -s "$XC"
+          ls -d /Applications/Xcode*.app || true
+          XC=$(ls -d /Applications/Xcode_*.app 2>/dev/null | grep -vi beta | sort -V | tail -1 || true)
+          if [ -n "$XC" ]; then sudo xcode-select -s "$XC"; else echo "uso o Xcode padrao da imagem"; fi
           xcodebuild -version
+          echo "SDK do iOS: $(xcrun --sdk iphoneos --show-sdk-version)"
 
-      - name: Instalar o XcodeGen
-        run: brew install xcodegen
+      - name: Garantir a plataforma do watchOS
+        # Com o app do relogio dentro, o Xcode so arquiva se a plataforma do watchOS estiver instalada
+        # ("watchOS 27 must be installed in order to archive the scheme"). A imagem pode vir sem ela.
+        run: |
+          V="$(xcrun --sdk watchos --show-sdk-version 2>/dev/null || true)"
+          echo "SDK do watchOS: ${V:-nenhum}"
+          tem() { xcrun simctl list runtimes 2>/dev/null | grep -q "watchOS ${V%%.*}\."; }
+          if [ -n "$V" ] && tem; then echo "ja instalada"; exit 0; fi
+          for N in 1 2 3; do
+            echo "baixando a plataforma do watchOS (tentativa $N)"
+            if sudo xcodebuild -downloadPlatform watchOS; then break; fi
+            sleep 20
+          done
+          xcrun simctl list runtimes | grep watchOS || echo "ainda sem ela: se o build reclamar do watchOS, e isto"
 
-      - name: Ajustar project.yml (tirar o time do dono, trocar o bundle id)
-        env:
-          BUNDLE_ID: ${{ inputs.bundle_id || 'com.gtm.chargespeed' }}
+      - name: Conferir quais .swift entram no build
+        # O XcodeGen compila SO as pastas do project.yml: ChargeSpeed/ (o original, mais LiveActivity/ e Extras/, que sao
+        # nossas), ChargeSpeedLiveActivity/ (a Atividade ao Vivo), Relogio/, Shared/ (iPhone e Atividade) e Comum/ (iPhone e
+        # relogio). Um .swift em outra pasta e ignorado em silencio e o build sai verde com o codigo velho.
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          import os, re, pathlib, sys
-          bid = os.environ["BUNDLE_ID"].strip()
-          if not re.fullmatch(r"[A-Za-z0-9.\-]+", bid):
-              sys.exit("bundle_id invalido")
-          p = pathlib.Path("project.yml")
-          s = p.read_text()
-          # O time do autor original nao existe na sua conta: fora (os dois alvos).
-          s = re.sub(r"^\s*DEVELOPMENT_TEAM:.*\n", "", s, flags=re.M)
-          s = s.replace("CODE_SIGN_STYLE: Automatic", "CODE_SIGN_STYLE: Manual")
-          # Uma troca so cobre: id do app, id da extensao (.LiveActivity) e os
-          # dois identificadores das tarefas de segundo plano.
-          n = s.count("com.gregwilson.chargespeed")
-          if n != 4:
-              sys.exit(f"esperava 4 ocorrencias do bundle id em project.yml, achei {n} - o upstream mudou")
-          s = s.replace("com.gregwilson.chargespeed", bid)
-          p.write_text(s)
-          print(s)
-          PY
-
-      - name: Ajustar a capacidade da bateria para o seu modelo
-        env:
-          BATTERY_WH: ${{ inputs.battery_wh || '14.3' }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import os, re, pathlib, sys
-          wh = os.environ["BATTERY_WH"].strip()
-          try:
-              v = float(wh)
-              assert 5.0 < v < 40.0
-          except Exception:
-              sys.exit(f"battery_wh invalido: {wh!r}")
-          p = pathlib.Path("ChargeSpeed/PowerMonitor.swift")
-          s = p.read_text()
-          # Desde a 0.2.0 o upstream escolhe a capacidade pelo modelo (hw.machine) e
-          # cai no valor do 17 Pro Max (19.7) para qualquer modelo que nao conhece,
-          # o que inclui o iPhone 17 base. Troca o valor padrao pelo informado aqui.
-          s, n = re.subn(r"(let\s+batteryWattHours:\s*Double\s*=\s*\{.*?default:\s*return\s*)[0-9.]+",
-                         lambda m: m.group(1) + wh, s, count=1, flags=re.S)
-          if n != 1:
-              # Formato antigo (ate a 0.1.x): valor fixo.
-              s, n = re.subn(r"(let\s+batteryWattHours:\s*Double\s*=\s*)[0-9.]+",
-                             lambda m: m.group(1) + wh, s)
-          if n != 1:
-              sys.exit("batteryWattHours nao encontrado - o upstream mudou")
-          p.write_text(s)
-          print(f"batteryWattHours padrao = {wh}")
-          PY
-
-      - name: Injetar o gancho da Live Activity no PowerMonitor (e o cliente HID unico)
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import pathlib, sys
-          p = pathlib.Path("ChargeSpeed/PowerMonitor.swift")
-          s = p.read_text()
-          anchor = "        updatePeak(snap)\n"
-          if s.count(anchor) != 1:
-              sys.exit("ancoradouro updatePeak(snap) nao encontrado - o upstream mudou")
-          s = s.replace(anchor, anchor + "        LiveActivityController.shared.sync(self)\n")
-          # Um cliente HID por processo (ver ChargeSpeed/LiveActivity/SharedSensors.swift).
-          hid = "private let sensors = HIDSensors()"
-          if s.count(hid) != 1:
-              sys.exit("'private let sensors = HIDSensors()' nao encontrado - o upstream mudou")
-          s = s.replace(hid, "private let sensors = HIDSensors.shared")
-          p.write_text(s)
-          print("gancho injetado, cliente HID compartilhado")
-          PY
-
-      - name: Gerar o .xcodeproj
-        run: xcodegen generate
-
-      - name: Compilar sem assinatura
-        run: |
-          set -euo pipefail
-          xcodebuild \
-            -project ChargeSpeed.xcodeproj \
-            -scheme ChargeSpeed \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath build \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            build 2>&1 | tee build.log | tail -40
-
-      - name: Mostrar os erros de compilacao
-        if: failure()
-        run: |
-          # O tail acima mostra so o fim do log, onde o erro costuma nao estar.
-          grep -E "error:|fatal error|ld: " build.log | sort -u | head -60 || true
-          {
-            echo "## Erros de compilacao"
-            echo ""
-            echo '```'
-            grep -E "error:|fatal error|ld: " build.log | sort -u | head -60 || true
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Empacotar o .ipa
-        run: |
-          set -euo pipefail
-          APP="build/Build/Products/Release-iphoneos/ChargeSpeed.app"
-          test -d "$APP" || { echo "App nao foi gerado"; exit 1; }
-          rm -rf Payload ChargeSpeed-unsigned.ipa
-          mkdir Payload
-          cp -R "$APP" Payload/
-          # Assinaturas do app E de cada extensao embutida.
-          find Payload -name "_CodeSignature" -type d -prune -exec rm -rf {} +
-          echo "Extensoes embutidas:"
-          if [ -d "Payload/ChargeSpeed.app/PlugIns" ]; then
-            ls -1 "Payload/ChargeSpeed.app/PlugIns"
-          else
-            echo "NENHUMA"
-            echo "A Live Activity nao foi embutida - sem ela o app instala mas o Dynamic Island nao aparece."
+          echo "=== commit: $(git rev-parse --short HEAD) - $(git log -1 --format='%cd %s' --date=iso)"
+          find ChargeSpeed ChargeSpeedLiveActivity Relogio Shared Comum -name '*.swift' | sort | while read -r f; do
+            printf "  %-58s %7s bytes  md5 %s\n" "$f" "$(wc -c < "$f" | tr -d ' ')" "$(md5 -q "$f" | cut -c1-8)"
+          done
+          FORA="$(find . -name '*.swift' -not -path './ChargeSpeed/*' -not -path './ChargeSpeedLiveActivity/*' -not -path './Relogio/*' -not -path './Shared/*' -not -path './Comum/*' -not -path './build*' -not -path './.git/*')"
+          if [ -n "$FORA" ]; then
+            echo "!!! .swift FORA das pastas do build (o build ignora):"
+            echo "$FORA"
             exit 1
           fi
-          zip -qry ChargeSpeed-unsigned.ipa Payload
-          ls -lh ChargeSpeed-unsigned.ipa
-          unzip -l ChargeSpeed-unsigned.ipa | head -30
 
-      - name: Guardar o log em caso de erro
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-log
-          path: build.log
-          if-no-files-found: ignore
+      - name: Ligar o que e do fork nos arquivos do original
+        # No repositorio os arquivos do autor original ficam iguais aos dele. As linhas que mudam entram aqui.
+        run: python3 ferramentas/ganchos.py
 
-      - name: Publicar o .ipa num Release
+      - name: Conferir o nome da Atividade ao Vivo
+        # O relogio abre o app pelo nome da struct, que esta escrito tambem no project.yml.
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+          if "struct ChargeActivityAttributes: ActivityAttributes" not in pathlib.Path("Shared/ChargeActivityAttributes.swift").read_text() \
+             or "- ChargeActivityAttributes" not in pathlib.Path("project.yml").read_text():
+              sys.exit("!!! o nome da struct tem de ser o de WKSupportsLiveActivityLaunchAttributeTypes (project.yml)")
+          print("OK")
+          PY
+
+      - name: Carimbar a versao no app
+        # Aparece em Ajustes > Sobre e no rodape do app do relogio.
+        run: |
+          set -euo pipefail
+          QUANDO="$(TZ=America/Recife date '+%d/%m %H:%M')"
+          cat > Comum/BuildInfo.swift <<EOS
+          // Gerado pelo workflow a cada build - nao edite.
+          enum BuildInfo {
+              static let commit = "${GITHUB_SHA::7}"
+              static let date   = "$QUANDO"
+              static let run    = "${GITHUB_RUN_NUMBER}"
+          }
+          EOS
+          cat Comum/BuildInfo.swift
+
+      - name: Gerar o projeto (XcodeGen)
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Compilar sem assinatura
+        # Sem -sdk: ele valeria tambem para o app do relogio, que precisa do SDK do watchOS.
+        run: |
+          set -o pipefail
+          xcodebuild -project ChargeSpeed.xcodeproj -scheme ChargeSpeed -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath build -archivePath build/ChargeSpeed.xcarchive \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CURRENT_PROJECT_VERSION="${GITHUB_RUN_NUMBER}" \
+            archive 2>&1 | tee xcodebuild.log | grep -E "error:|warning: .*(deprecated|unavailable)|ARCHIVE (SUCCEEDED|FAILED)" || true
+          grep -q "ARCHIVE SUCCEEDED" xcodebuild.log
+
+      - name: Conferir o app do iPhone, a Atividade ao Vivo e o app do relogio
+        run: |
+          python3 - <<'PY'
+          import plistlib, pathlib, sys
+          app = pathlib.Path("build/ChargeSpeed.xcarchive/Products/Applications/ChargeSpeed.app")
+          ler = lambda p: plistlib.loads((p / "Info.plist").read_bytes())
+          d = ler(app)
+          erros = []
+          def confere(ok, texto):
+              if not ok:
+                  erros.append(texto)
+          confere({"fetch", "processing", "location"} <= set(d.get("UIBackgroundModes", [])), "falta fetch, processing ou location em UIBackgroundModes")
+          for k in ("NSLocationWhenInUseUsageDescription", "NSLocationAlwaysAndWhenInUseUsageDescription"):
+              confere(d.get(k), f"falta {k} (o modo continuo nao poderia pedir a localizacao)")
+          tarefas = sorted(d.get("BGTaskSchedulerPermittedIdentifiers", []))
+          confere(tarefas == [d.get("CFBundleIdentifier") + s for s in (".processing", ".refresh")], f"as tarefas de segundo plano nao batem com o identificador do app: {tarefas}")
+          confere((app / "Metadata.appintents").is_dir(), "Metadata.appintents AUSENTE: as acoes nao apareceriam no app Atalhos")
+          confere(d.get("NSSupportsLiveActivities"), "falta NSSupportsLiveActivities (sem ele o iOS recusa a Atividade ao Vivo)")
+          confere("chargespeed" in [s for t in d.get("CFBundleURLTypes", []) for s in t.get("CFBundleURLSchemes", [])],
+                  "falta o esquema chargespeed:// (o toque no Bark nao abre o app)")
+          prim = d.get("CFBundleIcons", {}).get("CFBundlePrimaryIcon", {})
+          confere(prim.get("CFBundleIconFiles") or prim.get("CFBundleIconName"), "Info.plist sem o icone")
+          partes = {"a Atividade ao Vivo": app / "PlugIns" / "ChargeSpeedLiveActivity.appex", "o app do relogio": app / "Watch" / "ChargeSpeedRelogio.app"}
+          for nome, p in partes.items():
+              if not (p / "Info.plist").exists():
+                  erros.append(f"{nome} NAO esta em {p.parent.name}/")
+                  continue
+              x = ler(p)
+              print(nome + ":", x.get("CFBundleIdentifier"), "build", x.get("CFBundleVersion"), "| minimo", x.get("MinimumOSVersion"),
+                    "| plataforma", x.get("CFBundleSupportedPlatforms"))
+              for k in ("CFBundleVersion", "CFBundleShortVersionString"):
+                  confere(x.get(k) == d.get(k), f"{k} diferente do iPhone: {nome}")
+              if p.suffix == ".app":
+                  confere(x.get("CFBundleSupportedPlatforms") == ["WatchOS"], "o app do relogio nao foi compilado para o watchOS")
+                  confere(x.get("WKApplication") and x.get("WKCompanionAppBundleIdentifier") == d.get("CFBundleIdentifier"),
+                          "o app do relogio nao aponta para o do iPhone (WKCompanionAppBundleIdentifier)")
+                  confere(x.get("WKSupportsLiveActivityLaunchAttributeTypes") == ["ChargeActivityAttributes"], "o toque na Atividade ao Vivo nao abriria o app do relogio")
+          print("iPhone:", d.get("CFBundleIdentifier"), d.get("CFBundleShortVersionString"), "build", d.get("CFBundleVersion"))
+          if erros:
+              sys.exit("!!! " + "\n!!! ".join(erros))
+          print("OK")
+          PY
+
+      - name: Empacotar o .ipa da AltStore
+        # Sem o app do relogio: a AltStore nao instala nele.
+        run: |
+          set -euo pipefail
+          # Nome UNICO por build: com nome fixo, o navegador salva "(1).ipa" e e facil instalar o antigo.
+          IPA="ChargeSpeed-${GITHUB_RUN_NUMBER}-${GITHUB_SHA::7}.ipa"
+          echo "IPA=$IPA" >> "$GITHUB_ENV"
+          rm -rf Payload
+          mkdir Payload
+          cp -R build/ChargeSpeed.xcarchive/Products/Applications/ChargeSpeed.app Payload/
+          rm -rf Payload/ChargeSpeed.app/_CodeSignature Payload/ChargeSpeed.app/Watch
+          zip -qry "$IPA" Payload
+          ls -lh "$IPA"
+
+      - name: Assinar pela sua conta (link assinado, ad hoc)
+        id: assinado
+        continue-on-error: true
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPS_ENVIO: ${{ secrets.APPS_ENVIO }}
+        run: |
+          for V in ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8 APPLE_TEAM_ID APPS_ENVIO; do
+            if [ -z "${!V}" ]; then
+              echo "Sem o segredo $V: so o IPA da AltStore, sem o relogio."
+              echo "### Link assinado pulado: falta o segredo $V (LEIA-ME.md, Uma vez so)" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          done
+          set -euo pipefail
+          K="$RUNNER_TEMP/AuthKey_$ASC_KEY_ID.p8"
+          printf '%s\n' "$ASC_KEY_P8" > "$K"
+          trap 'rm -f "$K"' EXIT
+          AUTH=(-allowProvisioningUpdates -authenticationKeyPath "$K" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
+          APP=build/ChargeSpeed.xcarchive/Products/Applications/ChargeSpeed.app
+          # de onde o app confere se ha versao nova (so o assinado leva isso)
+          python3 ferramentas/atualizacao.py endereco chargespeed "$APP"
+          # de dentro para fora: o relogio, a Atividade ao Vivo e, por ultimo, o app. Nenhum usa permissao especial da conta
+          # (push, App Group), por isso sem --entitlements. O export re-assina tudo na nuvem, com o certificado de
+          # distribuicao e um perfil ad hoc para cada um, com os aparelhos registrados
+          codesign --force --sign - "$APP/Watch/ChargeSpeedRelogio.app"
+          codesign --force --sign - "$APP/PlugIns/ChargeSpeedLiveActivity.appex"
+          codesign --force --sign - "$APP"
+          cat > "$RUNNER_TEMP/export.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>release-testing</string>
+            <key>teamID</key><string>$APPLE_TEAM_ID</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>thinning</key><string>&lt;none&gt;</string>
+          </dict></plist>
+          EOF
+          xcodebuild -exportArchive -archivePath build/ChargeSpeed.xcarchive -exportPath build/export \
+            -exportOptionsPlist "$RUNNER_TEMP/export.plist" "${AUTH[@]}" 2>&1 | tee export.log
+          grep -q "EXPORT SUCCEEDED" export.log
+          ASSINADO="$(ls build/export/*.ipa | head -1)"
+          ls -lh "$ASSINADO"
+
+          # conferir: os tres assinados, cada um com o seu perfil e os aparelhos
+          rm -rf ver && mkdir ver && unzip -q "$ASSINADO" -d ver
+          APPV=ver/Payload/ChargeSpeed.app
+          RELV="$APPV/Watch/ChargeSpeedRelogio.app"
+          codesign --verify --strict "$RELV"
+          codesign --verify --deep --strict "$APPV"
+          security cms -D -i "$APPV/embedded.mobileprovision" > perfil.plist
+          security cms -D -i "$RELV/embedded.mobileprovision" > perfil-relogio.plist
+          python3 - <<'PY'
+          import plistlib, sys, os
+          p, r = (plistlib.load(open(f, "rb")) for f in ("perfil.plist", "perfil-relogio.plist"))
+          ap, ar = p.get("ProvisionedDevices", []), r.get("ProvisionedDevices", [])
+          # so a quantidade e os 8 primeiros caracteres (o modelo do chip): o log e publico
+          chips = lambda l: ", ".join(sorted({u[:8] if "-" in u else "antigo" for u in l}))
+          print("perfil do iPhone: ", len(ap), "aparelho(s), chips", chips(ap), "| vence", p.get("ExpirationDate"))
+          print("perfil do relogio:", len(ar), "aparelho(s), chips", chips(ar), "| vence", r.get("ExpirationDate"))
+          if not ap or not ar:
+              sys.exit("!!! perfil sem aparelhos: registre o iPhone e o relogio em Devices (developer.apple.com) e rode de novo")
+          if len(ar) < 2:
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+                  f.write("### Atencao: o perfil do relogio tem um aparelho so. Se o app nao chegar ao relogio, confira o UDID dele em Devices.\n")
+          open("vence.txt", "w").write(p["ExpirationDate"].strftime("%d/%m/%Y"))
+          PY
+
+          # para o servidor, nunca para o Release (os perfis dentro do IPA tem os UDIDs)
+          python3 ferramentas/atualizacao.py enviar chargespeed ChargeSpeed chargespeed "$ASSINADO" \
+            "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/ChargeSpeed/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
+
+      - name: Publicar o .ipa da AltStore num Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          TAG="ipa-$(date +%Y%m%d-%H%M%S)"
-          gh release create "$TAG" ChargeSpeed-unsigned.ipa \
-            --title "ChargeSpeed $TAG" \
-            --notes "IPA sem assinatura. Instale pelo AltStore, que assina com o seu Apple ID."
-          URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/ChargeSpeed-unsigned.ipa"
+          TAG="build-${GITHUB_RUN_NUMBER}"
+          QUANDO="$(TZ=America/Recife date '+%d/%m/%Y %H:%M')"
+          gh release create "$TAG" "$IPA" \
+            --target "$GITHUB_SHA" --latest \
+            --title "ChargeSpeed build ${GITHUB_RUN_NUMBER} (${GITHUB_SHA::7})" \
+            --notes "IPA sem assinatura e sem o app do relogio, gerado em $QUANDO: instale pelo AltStore."
           {
-            echo "## IPA pronto"
+            echo "## ChargeSpeed build ${GITHUB_RUN_NUMBER} (${GITHUB_SHA::7})"
             echo ""
-            echo "Link direto do arquivo:"
+            if [ "${{ steps.assinado.outcome }}" = success ] && [ -f vence.txt ]; then
+              echo "**Link assinado** (iPhone e relogio): no servidor. O Bark avisa."
+              echo "O perfil vale ate $(cat vence.txt). Depois disso, um build novo renova."
+              echo ""
+            fi
+            echo "AltStore (sem o relogio):"
             echo ""
-            echo "    $URL"
+            echo "    altstore://install?url=https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${IPA}"
             echo ""
-            echo "Abra este link no **Safari do iPhone** para baixar o .ipa,"
-            echo "ou cole no AltStore usando:"
-            echo ""
-            echo "    altstore://install?url=$URL"
-            echo ""
+            echo "Ajustes > Sobre mostra: ${GITHUB_RUN_NUMBER} · ${GITHUB_SHA::7}."
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "$URL"
+
+      - name: Resumo dos erros (se falhar)
+        if: failure() || steps.assinado.outcome == 'failure'
+        run: |
+          [ -f xcodebuild.log ] && grep -nE "error:|must be installed" xcodebuild.log | head -80 || true
+          [ -f export.log ] && grep -niE "error|failed|denied|permission" export.log | head -60 || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: logs
+          path: |
+            xcodebuild.log
+            export.log
+          if-no-files-found: ignore
+
+      - name: O link assinado falhou
+        # o IPA da AltStore saiu mesmo assim; o vermelho aqui e para voce ver e me avisar
+        if: steps.assinado.outcome == 'failure'
+        run: |
+          echo "### O link assinado falhou (o IPA da AltStore saiu). O motivo esta na execucao Reexecutar quando falta Mac." >> "$GITHUB_STEP_SUMMARY"
+          exit 1

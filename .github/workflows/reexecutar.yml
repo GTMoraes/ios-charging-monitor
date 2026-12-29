@@ -1,0 +1,99 @@
+name: Reexecutar quando falta Mac
+
+# Às vezes o GitHub não tem Mac livre: a execução espera 15 min e falha sem nem começar ("The job was not acquired by
+# Runner"). Este roda num Linux, confere se foi só isso e manda executar de novo até conseguir, por quase 6 h. Se algum
+# passo chegou a rodar, a falha é outra (código, assinatura): fica como está e o erro aparece escrito nesta página.
+on:
+  workflow_run:
+    workflows: ["Gerar o IPA (AltStore e link assinado)"]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  vigia:
+    # os pedidos feitos por ele mesmo já estão sendo acompanhados; um "Re-run" seu ganha um vigia novo
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.triggering_actor.login != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    env:
+      GH_TOKEN: ${{ github.token }}
+      EXECUCAO: ${{ github.event.workflow_run.id }}
+      NUMERO: ${{ github.event.workflow_run.run_number }}
+      FLUXO: ${{ github.event.workflow_run.workflow_id }}
+    steps:
+      - name: Pedir de novo até ter um Mac
+        id: vigia
+        run: |
+          API="repos/$GITHUB_REPOSITORY/actions"
+          PEDIDA=0
+          while [ $SECONDS -lt 20400 ]; do
+            # uma falha da rede ou do GitHub aqui só faz perguntar de novo
+            LIDO=$(gh api "$API/runs/$EXECUCAO" --jq '"\(.status) \(.conclusion) \(.run_attempt)"') || { sleep 60; continue; }
+            read -r ESTADO FIM TENTATIVA <<< "$LIDO"
+            # ainda rodando, na fila, ou o pedido que acabei de fazer ainda não apareceu
+            if [ "$ESTADO" != completed ] || [ "$TENTATIVA" -le "$PEDIDA" ]; then sleep 60; continue; fi
+            if [ "$FIM" != failure ]; then echo "tentativa $TENTATIVA: $FIM"; exit 0; fi
+
+            PASSOS=$(gh api "$API/runs/$EXECUCAO/jobs?filter=latest" --jq '[.jobs[].steps | length] | add // 0') || { sleep 60; continue; }
+            if [ "$PASSOS" != 0 ]; then
+              echo "tentativa $TENTATIVA: teve Mac e falhou num passo. Não é falta de Mac: não peço de novo."
+              echo "falhou=sim" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            NOVA=$(gh api "$API/workflows/$FLUXO/runs?per_page=1" --jq '.workflow_runs[0].run_number') || { sleep 60; continue; }
+            if [ "$NOVA" != "$NUMERO" ]; then echo "já existe a execução $NOVA, mais nova que esta ($NUMERO): fica com ela."; exit 0; fi
+
+            echo "tentativa $TENTATIVA: não havia Mac livre. Peço outra em 2 min."
+            sleep 120
+            if gh api -X POST "$API/runs/$EXECUCAO/rerun" --silent; then PEDIDA=$TENTATIVA; fi
+          done
+          echo "::error::quase 6 h sem Mac livre no GitHub. Tente mais tarde: abra a execução e toque em Re-run jobs."
+          exit 1
+
+      # O log só abre para quem está logado; as anotações e o resumo desta página, para qualquer um. É por aqui que o Claude
+      # lê o erro sem ter acesso à conta. O GitHub entrega o log já com os segredos cobertos por ***.
+      - name: Escrever o erro nesta página
+        if: steps.vigia.outputs.falhou == 'sim'
+        run: |
+          API="repos/$GITHUB_REPOSITORY/actions"
+          for ESPERA in 0 20 40 60; do
+            sleep $ESPERA
+            JOB=$(gh api "$API/runs/$EXECUCAO/jobs?filter=latest" --jq '[.jobs[] | select(.conclusion == "failure")][0].id') || continue
+            if gh api "$API/jobs/$JOB/logs" > log.txt; then break; fi
+          done
+          python3 - <<'PY'
+          import os, re
+          repo = os.environ["GITHUB_REPOSITORY"].split("/")[1]
+          linhas, comandos = [], False
+          for l in open("log.txt", encoding="utf-8-sig", errors="replace"):
+              l = re.sub(r"^\d{4}-\d\d-\d\dT\S+Z ?", "", l.rstrip())                 # a hora
+              l = re.sub(r"\x1b\[[0-9;]*m", "", l)                                   # as cores
+              # antes de cada passo o GitHub repete os comandos dele: ali "error:" não é erro
+              if l.startswith("##[group]Run "):
+                  comandos = True
+              if not comandos and l:
+                  linhas.append(l.replace(f"/Users/runner/work/{repo}/{repo}/", ""))
+              if l.startswith("##[endgroup]"):
+                  comandos = False
+          fim = next((k for k, l in enumerate(linhas) if l.startswith("##[error]Process completed")), len(linhas))
+          erros = []
+          for l in linhas:
+              if l.startswith("##[error]Process completed") or not re.search(r"^##\[error\]|error: |!!!", l):
+                  continue
+              l = re.sub(r"^##\[error\]|^\d+:(?=\S)", "", l)
+              if l not in erros:
+                  erros.append(l)
+
+          def anotar(titulo, texto):
+              texto = texto[:3000].replace("%", "%25").replace("\n", "%0A")
+              print(f"::error title={titulo}::{texto}")
+
+          for k, e in enumerate(erros[:8], 1):
+              anotar(f"Erro {k} de {len(erros)}", e)
+          anotar("Fim do log", "\n".join(linhas[max(0, fim - 25):fim]) or "o log não abriu")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write("### Erros\n\n```\n" + "\n".join(erros[:60]) + "\n```\n\n### Fim do log\n\n```\n"
+                      + "\n".join(linhas[max(0, fim - 60):fim]) + "\n```\n")
+          PY
